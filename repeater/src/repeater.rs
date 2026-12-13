@@ -63,18 +63,23 @@ where
         battery: &'a mut BATTERY,
         sensors: &'a mut SENSORS,
         led: &'a mut LED,
-    ) -> Self {
+    ) -> Result<Self, crate::platform::storage::Error> {
         log_memory_profile(platform.memory_profile());
 
         let defaults = AppConfig::generated_defaults(platform.identity_seed());
-        let config = AppConfig::load_or_create(&mut storage, defaults);
+        let config = AppConfig::load_or_create(&mut storage, defaults).inspect_err(|err| {
+            error!(
+                "Configuration unavailable; startup stopped: {}",
+                defmt::Debug2Format(err)
+            );
+        })?;
         log_effective_config(&config);
 
         // The repeater runs until the board reboots, so the context is never
         // freed. Leaking it lets the board's own tasks share it.
         let context = Box::leak(Box::new(AppContext::new(platform, config, storage)));
 
-        Self {
+        Ok(Self {
             context,
             radio,
             console,
@@ -83,7 +88,7 @@ where
             battery,
             sensors,
             led,
-        }
+        })
     }
 
     /// The repeater's context, for the board's own tasks, such as Wi-Fi, that

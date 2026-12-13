@@ -50,7 +50,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         None
     });
 
-    let repeater = Repeater::new(
+    let Ok(repeater) = Repeater::new(
         platform,
         storage,
         &mut devices.radio,
@@ -60,7 +60,9 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         &mut devices.battery,
         &mut devices.sensors,
         &mut devices.led,
-    );
+    ) else {
+        return core::future::pending().await;
+    };
     let context = repeater.context();
     let wifi_task = wifi_task(&mut devices.wifi, context);
     let sleep_request = repeater.run(true, wifi_task).await;

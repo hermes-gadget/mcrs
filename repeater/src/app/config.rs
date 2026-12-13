@@ -3,6 +3,7 @@ use super::{
     identity::{self, Identity, PrivateKey},
     regions::{RegionError, RegionMap},
 };
+use crate::platform::storage::Error as StorageError;
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::{self, Write};
 
@@ -278,27 +279,28 @@ impl AppConfig {
             .and_then(|data| decode_config_text(data, defaults))
     }
 
-    pub fn load_or_create<S>(storage: &mut S, defaults: Self) -> Self
-    where
-        S: crate::platform::Storage,
-    {
-        let default_identity_label = defaults.identity_label;
+    pub fn load_or_create<S: crate::platform::Storage>(
+        storage: &mut S,
+        defaults: Self,
+    ) -> Result<Self, StorageError> {
         let default_stored = StoredAppConfig::from_app_config(&defaults);
-
-        let (stored, identity_label) = match load_config_file(storage, &default_stored) {
+        match load_config_file(storage, &default_stored)? {
             Some((stored, needs_rewrite)) => {
                 if needs_rewrite {
-                    let _ = write_config_file(storage, &stored);
+                    write_config_file(storage, &stored)?;
                 }
-                (stored, "storage")
+                Ok(Self::from_stored(stored, "storage"))
             }
             None => {
-                let _ = write_config_file(storage, &default_stored);
-                (default_stored, default_identity_label)
+                write_config_file(storage, &default_stored)?;
+                let mut buffer = alloc::vec![0; APP_CONFIG_MAX_LEN];
+                let len = storage.read(APP_CONFIG_KEY, &mut buffer)?;
+                if buffer.get(..len) != Some(encode_config_text(&default_stored).as_slice()) {
+                    return Err(StorageError::Corrupt);
+                }
+                Ok(defaults)
             }
-        };
-
-        Self::from_stored(stored, identity_label)
+        }
     }
 
     fn from_stored(stored: StoredAppConfig, identity_label: &'static str) -> Self {
@@ -1096,17 +1098,35 @@ impl StoredAppConfig {
 fn load_config_file<S>(
     storage: &mut S,
     defaults: &StoredAppConfig,
-) -> Option<(StoredAppConfig, bool)>
+) -> Result<Option<(StoredAppConfig, bool)>, StorageError>
 where
     S: crate::platform::Storage,
 {
     let mut buffer = [0u8; APP_CONFIG_MAX_LEN];
-    let len = storage.read(APP_CONFIG_KEY, &mut buffer).ok()?;
-    let data = buffer.get(..len)?;
-
-    let config = decode_config_text(data, defaults)?;
+    let first = storage.read(APP_CONFIG_KEY, &mut buffer);
+    let len = match first {
+        Err(StorageError::NotFound) => return Ok(None),
+        // A retry may recover an existing file, never authorize provisioning.
+        Err(StorageError::Io) => storage.read(APP_CONFIG_KEY, &mut buffer)?,
+        result => result?,
+    };
+    let data = buffer.get(..len).ok_or(StorageError::Corrupt)?;
+    if first.is_ok() && data == UNPROVISIONED_CONFIG_TEXT {
+        return Ok(None);
+    }
+    // The overlay parser accepts partial profiles. A persisted record must
+    // supply its own identity, never inherit the random seed from this boot.
+    let text = core::str::from_utf8(data).map_err(|_| StorageError::Corrupt)?;
+    let identities = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| matches!(key.trim(), "identity.seed" | "identity.expanded"));
+    if identities.count() != 1 {
+        return Err(StorageError::Corrupt);
+    }
+    let config = decode_config_text(data, defaults).ok_or(StorageError::Corrupt)?;
     let encoded = encode_config_text(&config);
-    Some((config, data != encoded.as_slice()))
+    Ok(Some((config, first.is_ok() && data != encoded.as_slice())))
 }
 
 fn write_config_file<S>(
@@ -2125,6 +2145,50 @@ fn write_optional_coordinate(out: &mut String, coordinate_microdegrees: Option<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BootStorage {
+        data: Vec<u8>,
+        fail_once: bool,
+        writes: usize,
+    }
+
+    impl crate::platform::Storage for BootStorage {
+        fn read(&mut self, _: &str, buf: &mut [u8]) -> Result<usize, StorageError> {
+            if core::mem::take(&mut self.fail_once) {
+                return Err(StorageError::Io);
+            }
+            buf[..self.data.len()].copy_from_slice(&self.data);
+            Ok(self.data.len())
+        }
+
+        fn write_atomic(&mut self, _: &str, data: &[u8]) -> Result<(), StorageError> {
+            self.writes += 1;
+            self.data = data.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn boot_never_replaces_an_unreadable_identity() {
+        let mut storage = BootStorage {
+            data: encode_config_text(&defaults()),
+            fail_once: true,
+            writes: 0,
+        };
+        let boot = || AppConfig::generated_defaults([8; 32]);
+        for _ in 0..2 {
+            let loaded = AppConfig::load_or_create(&mut storage, boot()).unwrap();
+            assert!(loaded.private_key == defaults().private_key);
+        }
+        for bad in [b"version=1\n".as_slice(), b"", b"identity.seed=bad"] {
+            storage.data = bad.to_vec();
+            assert!(AppConfig::load_or_create(&mut storage, boot()).is_err());
+        }
+        assert_eq!(storage.writes, 0);
+        storage.data = UNPROVISIONED_CONFIG_TEXT.to_vec();
+        assert!(AppConfig::load_or_create(&mut storage, boot()).is_ok());
+        assert_eq!(storage.writes, 1);
+    }
 
     fn defaults() -> StoredAppConfig {
         StoredAppConfig::default_with_identity_seed([7; 32])

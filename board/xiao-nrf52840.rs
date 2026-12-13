@@ -131,7 +131,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut button = NoButton;
     let mut sensors = mcrs_nrf::sensors::NrfSensors(embassy_nrf::temp::Temp::new(p.TEMP, Irqs));
 
-    let repeater = Repeater::new(
+    let Ok(repeater) = Repeater::new(
         platform,
         storage,
         &mut radio,
@@ -141,7 +141,9 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         &mut battery,
         &mut sensors,
         &mut led,
-    );
+    ) else {
+        return core::future::pending().await;
+    };
     // Keep USB responsive during mesh processing, including without a host.
     let context = repeater.context();
     let sleep_request = repeater
