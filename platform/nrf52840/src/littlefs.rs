@@ -98,8 +98,9 @@ fn mount_or_format(mut device: FlashRegion) -> Result<(), Error> {
 impl Storage for NrfStorage {
     fn read(&mut self, key: &str, buffer: &mut [u8]) -> Result<usize, Error> {
         validate_key(key)?;
-        let fs =
-            Filesystem::mount_device_with_options(&self.device, options()).map_err(map_error)?;
+        // Only a missing directory entry is evidence of first boot.
+        let fs = Filesystem::mount_device_with_options(&self.device, options())
+            .map_err(map_read_error)?;
         let len = fs.stat(key).map_err(map_error)?.size as usize;
         if len > MAX_FILE_SIZE {
             return Err(Error::Corrupt);
@@ -107,7 +108,11 @@ impl Storage for NrfStorage {
         if len > buffer.len() {
             return Err(Error::BufferTooSmall);
         }
-        fs.read_file_into(key, buffer).map_err(map_error)
+        let read = fs.read_file_into(key, buffer).map_err(map_read_error)?;
+        if read != len {
+            return Err(Error::Corrupt);
+        }
+        Ok(read)
     }
 
     fn write_atomic(&mut self, key: &str, data: &[u8]) -> Result<(), Error> {
@@ -198,6 +203,13 @@ fn validate_key(key: &str) -> Result<(), Error> {
         return Err(Error::InvalidKey);
     }
     Ok(())
+}
+
+fn map_read_error(error: FsError) -> Error {
+    match error {
+        FsError::NotFound => Error::Corrupt,
+        other => map_error(other),
+    }
 }
 
 fn map_error(error: FsError) -> Error {
