@@ -247,7 +247,11 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         let previous_password = String::from(config.remote_cli_password());
         let previous_intervals = periodic::intervals(&config);
         let previous_lowvoltage = config.lowvoltage();
+        let previous_duty = config.duty_cycle_percent();
         update(&mut config)?;
+        if previous_duty != config.duty_cycle_percent() {
+            self.outbound.changed.signal(());
+        }
         let lowvoltage = config.lowvoltage();
         if lowvoltage.enabled != previous_lowvoltage.enabled
             || lowvoltage.sleep_mv != previous_lowvoltage.sleep_mv
@@ -953,20 +957,29 @@ impl AirtimeBudget {
         }
     }
 
-    fn ready_at_ms(&mut self, now_ms: u64, required_ms: u32, duty_cycle_percent: u8) -> u64 {
+    // None means no amount of waiting can fund this packet.
+    fn ready_at_ms(
+        &mut self,
+        now_ms: u64,
+        required_ms: u32,
+        duty_cycle_percent: u8,
+    ) -> Option<u64> {
         if duty_cycle_percent >= 100 {
-            return now_ms;
+            return Some(now_ms);
         }
         self.update(now_ms, duty_cycle_percent);
+        if u64::from(required_ms) > duty_cycle_max_budget_ms(duty_cycle_percent) {
+            return None;
+        }
         let required_ms = i64::from(required_ms);
         if self.available_ms >= required_ms {
-            now_ms
+            Some(now_ms)
         } else {
             let needed_ms = required_ms.saturating_sub(self.available_ms) as u64;
-            now_ms.saturating_add(div_ceil_u64(
+            Some(now_ms.saturating_add(div_ceil_u64(
                 needed_ms.saturating_mul(100),
                 duty_cycle_percent.clamp(1, 100) as u64,
-            ))
+            )))
         }
     }
 
@@ -1180,7 +1193,19 @@ async fn transmit_eligible_outbound<P: Platform, S: Storage, R, D>(
     } else {
         radio_config.packet_airtime_ms(next.packet_len)
     };
-    if airtime_budget.ready_at_ms(now_ms, required_ms, duty_cycle_percent) > now_ms {
+    let Some(ready) = airtime_budget.ready_at_ms(now_ms, required_ms, duty_cycle_percent) else {
+        if let Some(queued) = context.outbound.take_first() {
+            context.finish_forward(queued.dedup_signature, false);
+            context.outbound.complete_current();
+            context.record_packet_error();
+            warn!(
+                "Outbound packet dropped: {} ms exceeds {}% duty budget",
+                required_ms, duty_cycle_percent
+            );
+        }
+        return;
+    };
+    if ready > now_ms {
         return;
     }
     let Some(queued) = context.outbound.take_first() else {
@@ -1289,11 +1314,13 @@ where
     let next = context.outbound.next_after_reset();
     let budget_ready_ms = match next {
         Some(_) if duty_cycle_percent >= 100 => now_ms,
-        Some(queued) => airtime_budget.ready_at_ms(
-            now_ms,
-            radio_config.packet_airtime_ms(queued.packet_len),
-            duty_cycle_percent,
-        ),
+        Some(queued) => airtime_budget
+            .ready_at_ms(
+                now_ms,
+                radio_config.packet_airtime_ms(queued.packet_len),
+                duty_cycle_percent,
+            )
+            .unwrap_or(now_ms), // wake at eligibility to discard an impossible head
         None => now_ms,
     };
     if next.is_some_and(|queued| queued.eligible_at_ms <= now_ms && now_ms >= budget_ready_ms) {
@@ -1730,6 +1757,16 @@ enum ForwardDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_head_neither_consumes_nor_grants_credit() {
+        let mut budget = AirtimeBudget::new(0, 1);
+        budget.record_transmit(0, 35_000, 1);
+        assert_eq!(budget.ready_at_ms(0, 94_534, 1), None);
+        assert_eq!(budget.ready_at_ms(0, 1_000, 1), Some(0));
+        assert_eq!(budget.ready_at_ms(0, 1_001, 1), Some(100));
+        assert!(budget.ready_at_ms(0, 94_534, 3).is_some());
+    }
 
     fn ack_packet(size: usize, len: usize, remaining: Option<u8>) -> Packet {
         let hash = alloc::vec![0x42; len];
