@@ -154,6 +154,7 @@ async fn send_advert<P: Platform, S: Storage>(
             ),
             None => info!("Periodic: queued {} advert {} bytes", kind, len),
         },
+        Err(super::OutboundError::RadioOffline) => error!("Periodic: radio offline"),
         Err(_) => error!("Periodic: {} advert queue full", kind),
     }
 }

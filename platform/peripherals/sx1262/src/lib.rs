@@ -1,7 +1,10 @@
 //! The SX1262 LoRa transceiver as a repeater [`Radio`].
 #![no_std]
 
+extern crate alloc;
+mod handle;
 mod metrics;
+use handle::Handle;
 
 use crate::metrics::PacketMetrics;
 use defmt::{Debug2Format, debug, error};
@@ -32,6 +35,7 @@ const IQ_INVERTED: bool = false;
 const MAX_PAYLOAD_LEN: u8 = 255;
 
 /// How the board wires the SX1262.
+#[derive(Clone, Copy)]
 pub struct BoardConfig {
     pub tcxo_ctrl: Option<TcxoCtrlVoltage>,
     pub use_dcdc: bool,
@@ -65,10 +69,11 @@ where
     DLY: DelayNs,
 {
     /// The hardware, until [`Radio::start`] hands it to the driver.
-    hardware: Option<Hardware<SPI, CTRL, WAIT, DLY>>,
-    started: Option<Started<SPI, CTRL, WAIT, DLY>>,
+    hardware: Option<Hardware<Handle<SPI>, Handle<CTRL>, Handle<WAIT>, Handle<DLY>>>,
+    started: Option<Started<Handle<SPI>, Handle<CTRL>, Handle<WAIT>, Handle<DLY>>>,
 }
 
+#[derive(Clone)]
 struct Hardware<SPI, CTRL, WAIT, DLY> {
     spi: SPI,
     reset: CTRL,
@@ -115,19 +120,21 @@ where
     ) -> Self {
         Self {
             hardware: Some(Hardware {
-                spi,
-                reset,
-                dio1,
-                busy,
-                delay,
+                spi: Handle::new(spi),
+                reset: Handle::new(reset),
+                dio1: Handle::new(dio1),
+                busy: Handle::new(busy),
+                delay: Handle::new(delay),
                 board,
-                rx_enable,
+                rx_enable: rx_enable.map(Handle::new),
             }),
             started: None,
         }
     }
 
-    fn started(&mut self) -> Result<&mut Started<SPI, CTRL, WAIT, DLY>, ()> {
+    fn started(
+        &mut self,
+    ) -> Result<&mut Started<Handle<SPI>, Handle<CTRL>, Handle<WAIT>, Handle<DLY>>, ()> {
         self.started
             .as_mut()
             .ok_or_else(|| error!("sx1262: not started"))
@@ -142,7 +149,7 @@ where
     DLY: DelayNs,
 {
     async fn start(&mut self, config: RadioConfig) -> Result<(), ()> {
-        let Some(hardware) = self.hardware.take() else {
+        let Some(hardware) = self.hardware.clone() else {
             error!("sx1262: already started");
             return Err(());
         };
@@ -150,6 +157,7 @@ where
         match Started::new(hardware, config).await {
             Ok(started) => {
                 debug!("radio initialized");
+                self.hardware = None;
                 self.started = Some(started);
                 Ok(())
             }

@@ -408,6 +408,10 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         self.with_identity(|identity| *identity.node_hash()).await
     }
 
+    pub(crate) fn mark_radio_ready(&self) {
+        self.outbound.ready.set(true);
+    }
+
     pub fn status(&self) -> Status {
         let uptime_millis = self
             .platform
@@ -426,6 +430,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             packets_sent: self.packets_sent.load(Ordering::Relaxed),
             tx_airtime_ms: self.tx_airtime_ms.load(Ordering::Relaxed),
             packet_errors: self.packet_errors.load(Ordering::Relaxed),
+            radio_ready: self.outbound.ready.get(),
             outbound_queue_len: self.outbound.len().min(u16::MAX as usize) as u16,
             battery_level_percent: optional_battery_level(
                 self.battery_level_percent.load(Ordering::Relaxed),
@@ -758,6 +763,7 @@ pub enum InboundError {
 
 #[derive(Debug)]
 pub enum OutboundError {
+    RadioOffline,
     QueueFull,
 }
 
@@ -781,6 +787,7 @@ pub struct Status {
     pub packets_sent: u32,
     pub tx_airtime_ms: u32,
     pub packet_errors: u32,
+    pub radio_ready: bool,
     pub outbound_queue_len: u16,
     pub battery_level_percent: Option<u8>,
     pub battery_millivolts: Option<u16>,
@@ -816,6 +823,7 @@ struct SortedOutboundChannel {
     changed: Signal<CriticalSectionRawMutex, ()>,
     capacity: usize,
     active: AtomicU8,
+    ready: Cell<bool>,
 }
 
 impl SortedOutboundChannel {
@@ -826,10 +834,14 @@ impl SortedOutboundChannel {
             changed: Signal::new(),
             capacity,
             active: AtomicU8::new(0),
+            ready: Cell::new(false),
         }
     }
 
     fn try_send(&self, queued: QueuedTransmit) -> Result<(), OutboundError> {
+        if !self.ready.get() {
+            return Err(OutboundError::RadioOffline);
+        }
         self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
             let total = queue
@@ -1383,6 +1395,7 @@ async fn apply_repeater_rules<P: Platform, S: Storage>(
                 Ok(false) => {
                     context.duplicates_direct.fetch_add(1, Ordering::Relaxed);
                 }
+                Err(OutboundError::RadioOffline) => error!("ACK forward: radio offline"),
                 Err(OutboundError::QueueFull) => error!("ACK forward: outbound queue full"),
             }
         }
@@ -1440,6 +1453,10 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
                 &context.duplicates_flood,
             );
             info!("Protocol repeater: drop: duplicate");
+            return;
+        }
+        Err(OutboundError::RadioOffline) => {
+            error!("Protocol repeater: radio offline");
             return;
         }
         Err(OutboundError::QueueFull) => {
@@ -1956,6 +1973,12 @@ mod tests {
     #[test]
     fn sorted_outbound_channel_orders_and_bounds_all_retained_packets() {
         let channel = SortedOutboundChannel::new(2);
+        assert!(matches!(
+            channel.try_send(queued(100)),
+            Err(OutboundError::RadioOffline)
+        ));
+        assert_eq!(channel.len(), 0);
+        channel.ready.set(true);
         assert!(channel.try_send(queued(200)).is_ok());
         assert!(channel.try_send(queued(100)).is_ok());
         assert_eq!(channel.len(), 2);

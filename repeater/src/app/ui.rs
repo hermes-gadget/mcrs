@@ -217,6 +217,10 @@ async fn queue_advert<P: Platform, S: Storage>(
             }
             true
         }
+        Err(super::OutboundError::RadioOffline) => {
+            error!("Button: radio offline");
+            false
+        }
         Err(_) => {
             error!("Button: advert queue full");
             false

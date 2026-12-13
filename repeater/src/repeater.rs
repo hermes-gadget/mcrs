@@ -11,7 +11,7 @@ use embassy_futures::{
     join::{join, join5},
     select::{Either3, select3},
 };
-use embedded_hal_async::digital::Wait;
+use embedded_hal_async::{delay::DelayNs, digital::Wait};
 use embedded_io_async::{Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,14 +141,14 @@ where
     R: Radio,
 {
     let config = context.with_config(|config| config.radio()).await;
-    if radio.start(config).await.is_err() {
-        error!("Radio: start failed");
-        // Keep the CLI running so the settings can be fixed before rebooting.
-        loop {
-            core::future::pending::<()>().await;
-        }
-    }
     let mut delay = context.platform.delay();
+    let mut retry_ms = 1_000u32;
+    while radio.start(config).await.is_err() {
+        error!("Radio offline: retrying initialization in {} ms", retry_ms);
+        delay.delay_ms(retry_ms).await;
+        retry_ms = (retry_ms * 2).min(60_000);
+    }
+    context.mark_radio_ready();
     join(
         app::radio_loop(radio, context, config, &mut delay),
         periodic::startup_advert(context),

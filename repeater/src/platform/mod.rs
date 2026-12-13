@@ -112,8 +112,8 @@ pub struct ReceivedPacket {
 /// [`RadioConfig::PREAMBLE_LENGTH`] symbols.
 pub trait Radio {
     /// Sets the radio up with `config`, failing if the chip can't use a
-    /// setting. The repeater calls this once, before any other method, and
-    /// runs without the radio if it fails.
+    /// setting. On failure retain the peripherals: the repeater will retry
+    /// with backoff before calling any other method.
     fn start(&mut self, config: RadioConfig) -> impl Future<Output = Result<(), ()>>;
 
     fn start_receive(&mut self) -> impl Future<Output = Result<(), ()>>;

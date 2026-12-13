@@ -2167,6 +2167,15 @@ fn status_text<P: Platform, S: Storage>(context: &AppContext<P, S>) -> String {
         airtime_percent_x100 % 100
     );
     let _ = writeln!(output, "Packet errors: {}", status.packet_errors);
+    let _ = writeln!(
+        output,
+        "Radio: {}",
+        if status.radio_ready {
+            "ready"
+        } else {
+            "offline"
+        }
+    );
     let _ = writeln!(output, "Outbound queue: {}", status.outbound_queue_len);
     match status.noise_floor_dbm {
         Some(dbm) => {
@@ -2209,6 +2218,7 @@ async fn enqueue_command_packet<P: Platform, S: Storage>(
             }
             String::from(success)
         }
+        Err(super::OutboundError::RadioOffline) => String::from("Error - radio offline"),
         Err(_) => String::from("Error - outbound queue full"),
     }
 }
@@ -2522,6 +2532,7 @@ mod tests {
             packets_sent: 0,
             tx_airtime_ms: 0,
             packet_errors: 0,
+            radio_ready: true,
             outbound_queue_len: 0,
             battery_level_percent: None,
             battery_millivolts: None,
