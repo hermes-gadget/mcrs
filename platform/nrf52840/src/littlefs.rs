@@ -70,13 +70,22 @@ impl NrfStorage {
 fn mount_or_format(mut device: FlashRegion) -> Result<(), Error> {
     match Filesystem::mount_device_with_options(&device, options()) {
         Ok(_) => {}
-        // A new chip has these pages erased, and a board that has run Arduino
-        // firmware, such as MeshCore or Meshtastic, has its own filesystem
-        // there, in a format this can't read. A damaged filesystem goes too:
-        // without one the repeater would change identity at every boot, with no
-        // way to fix it remotely.
         Err(FsError::Corrupt) => {
-            warn!("LittleFS: no filesystem found, formatting");
+            // A mount failure also covers damaged or foreign filesystems.
+            // Require positive evidence from every page before any erase.
+            let mut bytes = [0; 256];
+            for block in 0..device.block_count as u32 {
+                for offset in (0..BLOCK_SIZE).step_by(bytes.len()) {
+                    let len = bytes.len().min(BLOCK_SIZE - offset);
+                    device
+                        .read(block, offset, &mut bytes[..len])
+                        .map_err(map_error)?;
+                    if bytes[..len].iter().any(|&byte| byte != 0xff) {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            warn!("LittleFS: formatting verified blank flash");
             Filesystem::format_device_with_options(&mut device, options()).map_err(map_error)?;
         }
         Err(error) => return Err(map_error(error)),
