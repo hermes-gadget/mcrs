@@ -22,8 +22,45 @@ fn options() -> FilesystemOptions {
     }
 }
 
+// Only MCFS conversions use the split layout. Keep the original record in
+// blocks 0..2, a permanent layout selector in block 2, and LittleFS in 3..end.
+// Existing full-partition LittleFS volumes and blank installs stay unchanged.
+const STAGING: &[u8; 16] = b"MCRS:MCFS:STAGE1";
+const COMMITTED: &[u8; 16] = b"MCRS:LFS3:READY1";
+
+// Block 2 can contain arbitrary file bytes on a full-size filesystem.
+// Never reinterpret a mountable volume as a migration.
+fn full_volume(device: &FlashPartition) -> Result<bool, Error> {
+    match Filesystem::mount_device_with_options(device, options()) {
+        Ok(_) => Ok(true),
+        Err(FsError::Corrupt) => Ok(false),
+        Err(error) => Err(map_error(error)),
+    }
+}
+
+fn marker(device: &FlashPartition) -> Result<[u8; 32], Error> {
+    let mut bytes = [0; 32];
+    device.read(2, 0, &mut bytes).map_err(map_error)?;
+    Ok(bytes)
+}
+
+fn committed(bytes: &[u8; 32]) -> bool {
+    &bytes[..16] == STAGING && &bytes[16..] == COMMITTED
+}
+
+// NOR programming may stop with only a subset of the requested bits cleared.
+// Never erase the selector to finish a torn write.
+fn can_finish(current: &[u8], expected: &[u8; 16]) -> bool {
+    current.iter().zip(expected).all(|(&a, &b)| a & b == b)
+}
+
 impl LittleFsStorage {
     pub fn new_read_only(device: FlashPartition, max_file_size: usize) -> Result<Self, Error> {
+        let device = if committed(&marker(&device)?) && !full_volume(&device)? {
+            device.after_blocks(3)?
+        } else {
+            device
+        };
         Filesystem::mount_device_with_options(&device, options()).map_err(map_error)?;
         Ok(Self {
             device,
@@ -32,39 +69,103 @@ impl LittleFsStorage {
     }
 
     pub fn new(mut device: FlashPartition, max_file_size: usize) -> Result<Self, Error> {
-        let mut header = [0xff; 12];
-        device.read(0, 0, &mut header).map_err(map_error)?;
-        let legacy = if &header[..4] == b"MCFS" {
-            // Hold the complete configuration in RAM before formatting. Formatting
-            // erases the entire partition, then app.conf is immediately restored.
-            let config = legacy_config(&device, &header, max_file_size)?;
-            Filesystem::format_device_with_options(&mut device, options()).map_err(map_error)?;
-            Some(config)
-        } else {
-            match Filesystem::mount_device_with_options(&device, options()) {
-                Ok(_) => {}
-                Err(error) => {
-                    // Never format a damaged filesystem or unknown format.
-                    if error == FsError::Corrupt && is_erased(&device)? {
-                        Filesystem::format_device_with_options(&mut device, options())
-                            .map_err(map_error)?;
-                    } else {
-                        return Err(map_error(error));
-                    }
-                }
-            }
-            None
-        };
-        let mut storage = Self {
-            device,
-            max_file_size,
-        };
-        if let Some(config) = legacy {
-            storage.write_atomic("app.conf", &config)?;
-        } else {
-            // Mutable mounting repairs any pending move left by a power cut.
+        let state = marker(&device)?;
+        if committed(&state) && !full_volume(&device)? {
+            // Never fall back to MCFS, even if the new filesystem is damaged
+            // or power failed while retiring the original.
+            let mut storage = Self {
+                device: device.after_blocks(3)?,
+                max_file_size,
+            };
             Filesystem::mount_device_mut_with_options(storage.device, options())
                 .map_err(map_error)?;
+            // A committed conversion always has app.conf. Its absence is not first boot.
+            storage.read("app.conf", &mut vec![0; max_file_size])?;
+            return Ok(storage);
+        }
+        let mut header = [0; 12];
+        device.read(0, 0, &mut header).map_err(map_error)?;
+        if &header[..4] == b"MCFS" && !full_volume(&device)? {
+            return Self::migrate(device, max_file_size, &header, state);
+        }
+        match Filesystem::mount_device_with_options(&device, options()) {
+            Ok(_) => {}
+            Err(FsError::Corrupt) if is_erased(&device)? => {
+                Filesystem::format_device_with_options(&mut device, options())
+                    .map_err(map_error)?;
+            }
+            Err(error) => return Err(map_error(error)),
+        }
+        Filesystem::mount_device_mut_with_options(device, options()).map_err(map_error)?;
+        Ok(Self {
+            device,
+            max_file_size,
+        })
+    }
+
+    fn migrate(
+        mut source: FlashPartition,
+        max_file_size: usize,
+        header: &[u8; 12],
+        state: [u8; 32],
+    ) -> Result<Self, Error> {
+        let config = legacy_config(&source, header, max_file_size)?;
+        if config.is_empty() || config.len() + 20 > 2 * source.config().block_size {
+            return Err(Error::Corrupt);
+        }
+        let mut target = source.after_blocks(3)?;
+        if &state[..16] != STAGING {
+            // Claim only unused space. A partial first marker is retryable
+            // because no target writes are allowed before marker readback.
+            if !can_finish(&state[..16], STAGING)
+                || state[16..] != [0xff; 16]
+                || !is_erased(&target)?
+            {
+                return Err(Error::Corrupt);
+            }
+            source.prog(2, 0, STAGING).map_err(map_error)?;
+            if &marker(&source)?[..16] != STAGING {
+                return Err(Error::Io);
+            }
+        }
+        if !can_finish(&state[16..], COMMITTED) {
+            return Err(Error::Corrupt);
+        }
+        let mut storage = Self {
+            device: target,
+            max_file_size,
+        };
+        // Only a verified staging marker authorizes rebuilding an interrupted
+        // format. The original is still outside the target's address range.
+        match Filesystem::mount_device_with_options(&target, options()) {
+            Ok(_) => {}
+            Err(FsError::Corrupt) if state[16..] == [0xff; 16] => {
+                Filesystem::format_device_with_options(&mut target, options())
+                    .map_err(map_error)?;
+            }
+            Err(error) => return Err(map_error(error)),
+        }
+        Filesystem::mount_device_mut_with_options(target, options()).map_err(map_error)?;
+        let mut restored = vec![0; max_file_size];
+        match storage.read("app.conf", &mut restored) {
+            Err(Error::NotFound) if state[16..] == [0xff; 16] => {
+                storage.write_atomic("app.conf", &config)?;
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        // read() remounts. Never overwrite a conflicting destination.
+        let len = storage.read("app.conf", &mut restored)?;
+        if restored.get(..len) != Some(config.as_slice()) {
+            return Err(Error::Corrupt);
+        }
+        source.prog(2, 16, COMMITTED).map_err(map_error)?;
+        if !committed(&marker(&source)?) {
+            return Err(Error::Io);
+        }
+        source.erase(0).map_err(map_error)?;
+        if config.len() + 20 > source.config().block_size {
+            source.erase(1).map_err(map_error)?;
         }
         Ok(storage)
     }

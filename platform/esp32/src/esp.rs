@@ -439,6 +439,25 @@ pub(super) struct FlashPartition {
 }
 
 impl FlashPartition {
+    /// Restrict both addressing and LittleFS geometry to the migration target.
+    pub(super) fn after_blocks(
+        self,
+        count: usize,
+    ) -> Result<Self, mcrs_repeater::platform::storage::Error> {
+        use mcrs_repeater::platform::storage::Error;
+        let skip = count.checked_mul(FLASH_SECTOR_SIZE).ok_or(Error::Corrupt)?;
+        if skip >= self.size || !self.offset.is_multiple_of(FLASH_SECTOR_SIZE as u32) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            offset: self
+                .offset
+                .checked_add(u32::try_from(skip).map_err(|_| Error::Corrupt)?)
+                .ok_or(Error::Corrupt)?,
+            size: self.size - skip,
+        })
+    }
+
     fn address(&self, block: u32, offset: usize, len: usize) -> littlefs_rust::Result<u32> {
         if block as usize >= self.size / FLASH_SECTOR_SIZE
             || offset
