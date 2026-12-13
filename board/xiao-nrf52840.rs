@@ -142,7 +142,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         &mut sensors,
         &mut led,
     ) else {
-        return core::future::pending().await;
+        core::future::pending().await
     };
     // Keep USB responsive during mesh processing, including without a host.
     let context = repeater.context();

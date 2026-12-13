@@ -48,7 +48,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         &mut devices.sensors,
         &mut devices.led,
     ) else {
-        return core::future::pending().await;
+        core::future::pending().await
     };
     let context = repeater.context();
     let wifi_task = wifi_task(&mut devices.wifi, context);

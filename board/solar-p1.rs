@@ -138,7 +138,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         &mut sensors,
         &mut led,
     ) else {
-        return core::future::pending().await;
+        core::future::pending().await
     };
     let context = repeater.context();
     let sleep_request = repeater
